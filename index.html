@@ -242,7 +242,8 @@
         <canvas id="meterCanvas" width="580" height="74"></canvas>
       </div>
 
-      <div id="statusDisplay" class="status-display">待機中</div>
+      <div id="statusDisplay" class="status-display" role="status" aria-live="polite">待機中</div>
+      <div class="status-display">※ マイク機能にはHTTPSでの公開と、ブラウザのマイク使用許可が必要です。</div>
 
       <div class="action-buttons">
         <button id="showNowBtn" class="btn" type="button">今すぐ全音符を表示</button>
@@ -288,6 +289,7 @@
     let timeDomainData = null;
     let rafId = null;
     let isRunning = false;
+    let isStarting = false;
 
     let isSounding = false;
     let lastSoundTimeSec = null;
@@ -622,11 +624,75 @@
       rafId = requestAnimationFrame(processAudioFrame);
     }
 
+    function microphoneErrorMessage(err) {
+      const name = err && err.name ? err.name : "";
+      const detail = err && err.message ? `（${err.message}）` : "";
+
+      switch (name) {
+        case "NotAllowedError":
+        case "PermissionDeniedError":
+          return "マイクが許可されていません。アドレスバー左のサイト設定、または端末の設定で、このサイトのマイクを「許可」にしてから再試行してください。";
+        case "NotFoundError":
+        case "DevicesNotFoundError":
+          return "マイクが見つかりません。マイクが接続・有効になっているか確認してください。";
+        case "NotReadableError":
+        case "TrackStartError":
+          return "マイクを起動できません。他のアプリがマイクを使用中なら終了し、ブラウザを再読み込みしてください。";
+        case "OverconstrainedError":
+          return "利用できるマイク設定に対応していません。別のマイクを選ぶか、ブラウザを変えてお試しください。";
+        case "SecurityError":
+          return "ブラウザのセキュリティ設定によりマイクを使用できません。HTTPSのページで開いているか確認してください。";
+        case "AbortError":
+          return "マイクの起動が中断されました。もう一度「マイク開始」を押してください。";
+        case "TypeError":
+          return "マイク機能を利用できません。HTTPSで公開されているか、ブラウザがマイク入力に対応しているか確認してください。";
+        default:
+          return `マイクの開始に失敗しました${detail}`;
+      }
+    }
+
+    function releaseAudioResources() {
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((track) => track.stop());
+        mediaStream = null;
+      }
+      if (audioCtx) {
+        const oldContext = audioCtx;
+        audioCtx = null;
+        oldContext.close().catch(() => {});
+      }
+      analyser = null;
+      timeDomainData = null;
+    }
+
     async function startMicrophone() {
+      if (isRunning || isStarting) return;
+
+      isStarting = true;
+      toggleMicBtn.disabled = true;
+      statusDisplay.textContent = "マイクの使用許可を確認しています…";
+      centsDisplay.textContent = "ブラウザにマイクの使用を許可してください";
+      centsDisplay.style.color = "#666666";
+
       try {
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          alert("このブラウザはマイク入力（getUserMedia）に対応していないか、HTTPS環境ではありません。");
-          return;
+        // getUserMedia is available only in secure contexts (HTTPS or localhost).
+        if (!window.isSecureContext) {
+          throw new Error("安全な接続ではありません。Webアプリを https:// で開いてください（localhostは例外です）。");
+        }
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+          throw new Error("このブラウザではマイク入力を利用できません。Chrome / Edge / Safariの最新版で、HTTPSのURLから開いてください。");
+        }
+
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextClass) {
+          throw new Error("このブラウザはWeb Audio APIに対応していません。別の最新版ブラウザをお試しください。");
+        }
+
+        // Create and resume AudioContext directly from the button action,
+        // before waiting for the microphone permission prompt.
+        audioCtx = new AudioContextClass();
+        if (audioCtx.state === "suspended") {
+          await audioCtx.resume();
         }
 
         mediaStream = await navigator.mediaDevices.getUserMedia({
@@ -637,12 +703,6 @@
           },
           video: false,
         });
-
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        audioCtx = new AudioContextClass();
-        if (audioCtx.state === "suspended") {
-          await audioCtx.resume();
-        }
 
         const source = audioCtx.createMediaStreamSource(mediaStream);
         analyser = audioCtx.createAnalyser();
@@ -655,13 +715,34 @@
         toggleMicBtn.textContent = "マイク停止";
         toggleMicBtn.classList.remove("btn-primary");
         toggleMicBtn.classList.add("btn-stop");
-        centsDisplay.textContent = "声を出すと音程とズレが表示されます";
+        centsDisplay.textContent = "入力を受信しています。楽器を鳴らしてください。";
         centsDisplay.style.color = "#666666";
-        statusDisplay.textContent = "待機中（声を出したり歌ったりしてください）";
+        statusDisplay.textContent = audioCtx.state === "running"
+          ? "マイク接続済み・音を待っています"
+          : "マイクは接続しましたが音声処理が停止中です。もう一度開始してください。";
+
+        if (audioCtx.state !== "running") {
+          throw new Error("ブラウザの音声処理を開始できませんでした。ページを再読み込みして再試行してください。");
+        }
 
         rafId = requestAnimationFrame(processAudioFrame);
       } catch (err) {
-        alert(`マイクの開始に失敗しました: ${err.message || err}`);
+        console.error("Microphone start failed:", err);
+        isRunning = false;
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        releaseAudioResources();
+        toggleMicBtn.textContent = "マイク開始";
+        toggleMicBtn.classList.remove("btn-stop");
+        toggleMicBtn.classList.add("btn-primary");
+        statusDisplay.textContent = microphoneErrorMessage(err);
+        centsDisplay.textContent = "設定を確認してから、もう一度お試しください。";
+        centsDisplay.style.color = "#991b1b";
+      } finally {
+        isStarting = false;
+        toggleMicBtn.disabled = false;
       }
     }
 
@@ -671,15 +752,7 @@
         cancelAnimationFrame(rafId);
         rafId = null;
       }
-      if (mediaStream) {
-        mediaStream.getTracks().forEach((track) => track.stop());
-        mediaStream = null;
-      }
-      if (audioCtx) {
-        audioCtx.close();
-        audioCtx = null;
-      }
-      analyser = null;
+      releaseAudioResources();
       isSounding = false;
       activeNote = null;
       candidateNote = null;
@@ -689,16 +762,26 @@
       toggleMicBtn.classList.remove("btn-stop");
       toggleMicBtn.classList.add("btn-primary");
       statusDisplay.textContent = "マイク停止中";
+      centsDisplay.textContent = "「マイク開始」を押すと再開します";
       drawMeter(null);
     }
 
     // --- イベント登録 ---
     toggleMicBtn.addEventListener("click", () => {
+      if (isStarting) return;
       if (isRunning) {
         stopMicrophone();
       } else {
         startMicrophone();
       }
+    });
+
+    // Stop the microphone when the page is closed or navigated away from.
+    window.addEventListener("pagehide", () => {
+      isRunning = false;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = null;
+      releaseAudioResources();
     });
 
     thresholdSlider.addEventListener("input", () => {

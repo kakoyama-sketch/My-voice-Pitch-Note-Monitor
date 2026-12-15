@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-"""
-Created on Tue Dec 15 10:33:10 2026
-
-@author: kakoyama
-"""
-
 <!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -437,4 +430,286 @@ Created on Tue Dec 15 10:33:10 2026
         ctx.lineTo(x, h - 22);
         ctx.stroke();
 
+        if (c === -50 || c === -20 || c === 0 || c === 20 || c === 50) {
+          ctx.fillStyle = "#555555";
+          const label = c === 0 ? "0" : (c > 0 ? `+${c}` : `${c}`);
+          ctx.fillText(label, x, h - 10);
+        }
+      }
+
+      // 左右ガイド文字
+      ctx.font = "bold 12px Meiryo, sans-serif";
+      ctx.fillStyle = "#1565c0";
+      ctx.textAlign = "left";
+      ctx.fillText("♭ 低い", 14, 15);
+
+      ctx.fillStyle = "#c62828";
+      ctx.textAlign = "right";
+      ctx.fillText("高い ♯", w - 14, 15);
+
+      // 針の描画
+      if (cents !== null && !Number.isNaN(cents)) {
+        const clamped = Math.max(-50.0, Math.min(50.0, cents));
+        const x = cx + (clamped / 50.0) * halfSpan;
+
+        let color = "#c62828";
+        if (Math.abs(cents) <= IN_TUNE_CENTS) {
+          color = "#2e7d32";
+        } else if (cents < 0) {
+          color = "#1565c0";
+        }
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(x, 18);
+        ctx.lineTo(x, h - 22);
+        ctx.stroke();
+
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(x - 8, 6);
+        ctx.lineTo(x + 8, 6);
+        ctx.lineTo(x, 20);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    function updateLiveDisplay(noteStr, freq, cents, sounding) {
+      if (sounding && noteStr && freq !== null && cents !== null) {
+        let color = "#c62828";
+        let guide = `シャープ（やや高い） ▶  ${cents >= 0 ? "+" : ""}${cents.toFixed(1)} cents`;
+
+        if (Math.abs(cents) <= IN_TUNE_CENTS) {
+          color = "#2e7d32";
+          guide = `★ ジャストピッチ！ (${cents >= 0 ? "+" : ""}${cents.toFixed(1)} cents)`;
+        } else if (cents < 0) {
+          color = "#1565c0";
+          guide = `◀ フラット（やや低い）  ${cents.toFixed(1)} cents`;
+        }
+
+        noteDisplay.textContent = noteStr;
+        noteDisplay.style.color = color;
+        centsDisplay.textContent = guide;
+        centsDisplay.style.color = color;
+        statusDisplay.textContent = `検出中: ${noteStr}  |  実測 ${freq.toFixed(1)} Hz`;
+        drawMeter(cents);
+      } else {
+        drawMeter(null);
+        if (lastSoundTimeSec !== null) {
+          const nowSec = performance.now() / 1000.0;
+          const elapsed = nowSec - lastSoundTimeSec;
+          const remain = Math.max(0.0, SILENCE_TIMEOUT_SEC - elapsed);
+          if (!summaryShownForCurrentPhrase) {
+            statusDisplay.textContent = `無音中… 全音符表示まであと ${remain.toFixed(1)} 秒`;
+          } else {
+            statusDisplay.textContent = "停止中（次の声を待つと再開します）";
+          }
+        } else if (isRunning) {
+          statusDisplay.textContent = "待機中（声を出したり歌ったりしてください）";
+        }
+      }
+    }
+
+    function displayRecordedNotes() {
+      if (recordedNotes.length === 0) {
+        notesLog.value = "記録された音符はありません。\n";
+        return;
+      }
+
+      const seq = recordedNotes.map((item) => item.note).join(" -> ");
+      let out = `【音列（全${recordedNotes.length}音）】\n${seq}\n\n`;
+      out += "【詳細ログ（音名 / 周波数 / 発声始めのズレ）】\n";
+
+      recordedNotes.forEach((item, idx) => {
+        const num = String(idx + 1).padStart(2, " ");
+        const notePadded = item.note.padEnd(4, " ");
+        const freqStr = item.freq.toFixed(1).padStart(6, " ");
+        const centsStr = `${item.cents >= 0 ? "+" : ""}${item.cents.toFixed(1)}`.padStart(6, " ");
+        const offStr = `+${item.offset.toFixed(2)}s`.padStart(7, " ");
+        out += `${num}. ${notePadded}  (${freqStr} Hz, ${centsStr} cents, ${offStr})\n`;
+      });
+
+      notesLog.value = out;
+    }
+
+    function clearHistory() {
+      recordedNotes = [];
+      phraseStartTimeSec = null;
+      lastSoundTimeSec = null;
+      summaryShownForCurrentPhrase = false;
+      activeNote = null;
+      candidateNote = null;
+      stableCount = 0;
+
+      noteDisplay.textContent = "--";
+      noteDisplay.style.color = "#1f4e78";
+      centsDisplay.textContent = isRunning
+        ? "声を出すと音程とズレが表示されます"
+        : "「マイク開始」を押して声を出したり歌ったりしてください";
+      centsDisplay.style.color = "#666666";
+      statusDisplay.textContent = "履歴をクリアしました";
+      notesLog.value = "";
+      drawMeter(null);
+    }
+
+    function processAudioFrame() {
+      if (!isRunning || !analyser || !audioCtx) return;
+
+      analyser.getFloatTimeDomainData(timeDomainData);
+      const nowSec = performance.now() / 1000.0;
+      const rmsThresh = getThreshold();
+      const a4Hz = getSelectedA4();
+
+      const freq = estimatePitchAutocorr(timeDomainData, audioCtx.sampleRate, rmsThresh);
+
+      if (freq !== null) {
+        const midiFloat = freqToMidi(freq, a4Hz);
+        const midiRounded = Math.round(midiFloat);
+        const cents = (midiFloat - midiRounded) * 100.0;
+        const noteStr = midiToNoteName(midiRounded);
+
+        if (!isSounding) {
+          isSounding = true;
+          summaryShownForCurrentPhrase = false;
+          if (phraseStartTimeSec === null) {
+            phraseStartTimeSec = nowSec;
+          }
+        }
+
+        lastSoundTimeSec = nowSec;
+
+        if (noteStr === candidateNote) {
+          stableCount += 1;
+        } else {
+          candidateNote = noteStr;
+          stableCount = 1;
+        }
+
+        if (stableCount >= STABLE_FRAMES_REQUIRED && noteStr !== activeNote) {
+          activeNote = noteStr;
+          recordedNotes.push({
+            note: noteStr,
+            freq: freq,
+            cents: cents,
+            offset: nowSec - phraseStartTimeSec,
+          });
+        }
+
+        updateLiveDisplay(noteStr, freq, cents, true);
+      } else {
+        candidateNote = null;
+        stableCount = 0;
+        if (isSounding) {
+          isSounding = false;
+          activeNote = null;
+        }
+
         if (
+          !isSounding &&
+          lastSoundTimeSec !== null &&
+          !summaryShownForCurrentPhrase &&
+          (nowSec - lastSoundTimeSec) >= SILENCE_TIMEOUT_SEC
+        ) {
+          summaryShownForCurrentPhrase = true;
+          displayRecordedNotes();
+        }
+
+        updateLiveDisplay(null, null, null, false);
+      }
+
+      rafId = requestAnimationFrame(processAudioFrame);
+    }
+
+    async function startMicrophone() {
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          alert("このブラウザはマイク入力（getUserMedia）に対応していないか、HTTPS環境ではありません。");
+          return;
+        }
+
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+          video: false,
+        });
+
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new AudioContextClass();
+        if (audioCtx.state === "suspended") {
+          await audioCtx.resume();
+        }
+
+        const source = audioCtx.createMediaStreamSource(mediaStream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = FFT_SIZE;
+        source.connect(analyser);
+
+        timeDomainData = new Float32Array(analyser.fftSize);
+        isRunning = true;
+
+        toggleMicBtn.textContent = "マイク停止";
+        toggleMicBtn.classList.remove("btn-primary");
+        toggleMicBtn.classList.add("btn-stop");
+        centsDisplay.textContent = "声を出すと音程とズレが表示されます";
+        centsDisplay.style.color = "#666666";
+        statusDisplay.textContent = "待機中（声を出したり歌ったりしてください）";
+
+        rafId = requestAnimationFrame(processAudioFrame);
+      } catch (err) {
+        alert(`マイクの開始に失敗しました: ${err.message || err}`);
+      }
+    }
+
+    function stopMicrophone() {
+      isRunning = false;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((track) => track.stop());
+        mediaStream = null;
+      }
+      if (audioCtx) {
+        audioCtx.close();
+        audioCtx = null;
+      }
+      analyser = null;
+      isSounding = false;
+      activeNote = null;
+      candidateNote = null;
+      stableCount = 0;
+
+      toggleMicBtn.textContent = "マイク開始";
+      toggleMicBtn.classList.remove("btn-stop");
+      toggleMicBtn.classList.add("btn-primary");
+      statusDisplay.textContent = "マイク停止中";
+      drawMeter(null);
+    }
+
+    // --- イベント登録 ---
+    toggleMicBtn.addEventListener("click", () => {
+      if (isRunning) {
+        stopMicrophone();
+      } else {
+        startMicrophone();
+      }
+    });
+
+    thresholdSlider.addEventListener("input", () => {
+      thresholdVal.textContent = parseFloat(thresholdSlider.value).toFixed(3);
+    });
+
+    showNowBtn.addEventListener("click", displayRecordedNotes);
+    clearBtn.addEventListener("click", clearHistory);
+
+    // 初期メーター描画
+    drawMeter(null);
+  </script>
+</body>
+</html>
